@@ -2,7 +2,7 @@
 
 Tab completion for the [Vercel CLI](https://vercel.com/docs/cli) in zsh. Completion only: no aliases, no wrapper functions.
 
-`_vercel` is generated from the command definitions that ship inside the `vercel` npm package, so it matches what `vercel --help` reports for the version in [`vercel-version`](vercel-version). A scheduled workflow regenerates it against the latest release every day and opens a pull request when something changed.
+`_vercel` is generated from the command definitions that ship inside the `vercel` npm package, so it matches what `vercel --help` reports for the version in [`vercel-version`](vercel-version). A scheduled workflow regenerates it against the latest release every day; when something changed and the tests pass, it opens and merges a pull request and tags the merge commit with the Vercel CLI version.
 
 ## What it completes
 
