@@ -29,14 +29,16 @@ if (!packageDir) {
   throw new Error('Pass the path to the installed `vercel` package');
 }
 const distDir = path.join(packageDir, 'dist');
-// A global install nests the dependency under `vercel`; a local install hoists it next to it.
+// A global install nests the dependency under `vercel`; a local or scoped install hoists it next to it.
+// Newer releases bundle sandbox directly into `@vercel/cli-support/dist/chunks`.
 const sandboxDir = [
   path.join(packageDir, 'node_modules', SANDBOX_COMMAND),
   path.join(packageDir, '..', SANDBOX_COMMAND),
-].find(dir => fs.existsSync(path.join(dir, 'package.json')));
-if (!sandboxDir) {
-  throw new Error(`Cannot find the \`${SANDBOX_COMMAND}\` package that ${packageDir} depends on`);
-}
+  path.join(packageDir, '..', '..', SANDBOX_COMMAND),
+].find(dir => {
+  const pkgPath = path.join(dir, 'package.json');
+  return fs.existsSync(pkgPath) && JSON.parse(fs.readFileSync(pkgPath, 'utf8')).name === SANDBOX_COMMAND;
+});
 
 function findFile(dir, pattern, marker) {
   const match = fs
@@ -189,18 +191,91 @@ function nodeFromSandboxHelp(help, meta) {
 }
 
 async function loadSandboxTree() {
-  const appFile = findFile(path.join(sandboxDir, 'dist'), /^app-.*\.mjs$/, 'require_cjs as ');
-  const source = fs.readFileSync(appFile, 'utf8');
-  const exportName = local => {
-    const match = source.match(new RegExp(`\\b${local} as (\\w+)`));
-    if (!match) {
-      throw new Error(`sandbox no longer exports ${local}`);
+  let cmdTs;
+  let loadApp;
+  let sandboxVersion = null;
+
+  if (sandboxDir) {
+    sandboxVersion = JSON.parse(fs.readFileSync(path.join(sandboxDir, 'package.json'), 'utf8')).version;
+    const sandboxDistDir = path.join(sandboxDir, 'dist');
+    const appFile = findFile(sandboxDistDir, /^app-.*\.mjs$/, 'subcommands');
+    const source = fs.readFileSync(appFile, 'utf8');
+    const appModule = await import(appFile);
+
+    if (source.includes('require_cjs as ')) {
+      const exportName = local => {
+        const match = source.match(new RegExp(`\\b${local} as (\\w+)`));
+        if (!match) {
+          throw new Error(`sandbox no longer exports ${local}`);
+        }
+        return match[1];
+      };
+      cmdTs = appModule[exportName('require_cjs')]();
+      const app = appModule[exportName('app')]({ appName: `vercel ${SANDBOX_COMMAND}` });
+      loadApp = async () => app;
+    } else {
+      const metaFile = findFile(sandboxDistDir, /^command-metadata-.*\.mjs$/, 'setDefaultHelpFormatter');
+      const metaModule = await import(metaFile);
+      const getCmdTs = Object.values(metaModule).find(value => typeof value === 'function');
+      const lazyApp = Object.values(appModule).find(value => typeof value === 'function');
+      if (!getCmdTs || !lazyApp) {
+        throw new Error('sandbox no longer exports cmd-ts and app helpers');
+      }
+      cmdTs = getCmdTs();
+      loadApp = argv => lazyApp(argv, { appName: `vercel ${SANDBOX_COMMAND}` });
     }
-    return match[1];
-  };
-  const module = await import(appFile);
-  const cmdTs = module[exportName('require_cjs')]();
-  const app = module[exportName('app')]({ appName: `vercel ${SANDBOX_COMMAND}` });
+  } else {
+    const chunksDir = path.join(distDir, 'chunks');
+    const appFile = findFile(chunksDir, /\.js$/, 'Interfacing with Vercel Sandbox');
+    const cmdTsFile = findFile(chunksDir, /\.js$/, 'setDefaultHelpFormatter');
+    const appModule = await import(appFile);
+    const cmdTsModule = await import(cmdTsFile);
+    for (const value of Object.values(cmdTsModule)) {
+      if (typeof value !== 'function') continue;
+      try {
+        const candidate = value();
+        if (candidate && typeof candidate === 'object' && 'setDefaultHelpFormatter' in candidate) {
+          cmdTs = candidate;
+          break;
+        }
+      } catch {
+        // Not the cmd-ts factory export
+      }
+    }
+    if (!cmdTs || typeof appModule.createApp !== 'function') {
+      throw new Error(`Cannot load bundled \`${SANDBOX_COMMAND}\` CLI from ${chunksDir}`);
+    }
+    process.env.VERCEL_SANDBOX_TELEMETRY_DISABLED = '1';
+    const runner = appModule.createApp({
+      appName: `vercel ${SANDBOX_COMMAND}`,
+      withoutAuth: false,
+      getAuthHeaders: () => ({}),
+    });
+    const origRunDescriptor = Object.getOwnPropertyDescriptor(cmdTs, 'run');
+    loadApp = async argv => {
+      let capturedApp;
+      Object.defineProperty(cmdTs, 'run', {
+        value: app => {
+          capturedApp = app;
+        },
+        configurable: true,
+      });
+      try {
+        await runner.run(argv);
+      } finally {
+        if (origRunDescriptor) {
+          Object.defineProperty(cmdTs, 'run', origRunDescriptor);
+        }
+      }
+      if (!capturedApp) {
+        throw new Error(`Could not capture bundled sandbox app for ${argv.join(' ')}`);
+      }
+      if (!sandboxVersion && capturedApp.version) {
+        sandboxVersion = capturedApp.version;
+      }
+      return capturedApp;
+    };
+  }
 
   let captured;
   cmdTs.setDefaultHelpFormatter({
@@ -216,7 +291,9 @@ async function loadSandboxTree() {
 
   const build = async (commandPath, meta) => {
     captured = undefined;
-    await cmdTs.runSafely(app, [...commandPath, '--help']);
+    const args = [...commandPath, '--help'];
+    const app = await loadApp(args);
+    await cmdTs.runSafely(app, args);
     if (!captured) {
       throw new Error(`No help captured for sandbox ${commandPath.join(' ')}`);
     }
@@ -238,7 +315,8 @@ async function loadSandboxTree() {
     }
     return node;
   };
-  return build([], { name: SANDBOX_COMMAND });
+  const tree = await build([], { name: SANDBOX_COMMAND });
+  return { tree, version: sandboxVersion };
 }
 
 function quote(text) {
@@ -355,12 +433,11 @@ const { globalCommandOptions } = await import(
 );
 const { rootHelpCommands } = await import(path.join(distDir, 'root-help-commands.mjs'));
 const { version } = JSON.parse(fs.readFileSync(path.join(packageDir, 'package.json'), 'utf8'));
-const sandboxVersion = JSON.parse(fs.readFileSync(path.join(sandboxDir, 'package.json'), 'utf8')).version;
 
 const rootDescriptions = new Map(
   rootHelpCommands.flatMap(command => command.names.map(name => [name, command.description]))
 );
-const sandboxTree = await loadSandboxTree();
+const { tree: sandboxTree, version: sandboxVersion } = await loadSandboxTree();
 
 const topLevel = commandsStructs
   .filter(struct => !struct.hidden)
@@ -466,12 +543,20 @@ _vercel() {
       (( skip-- ))
     elif (( ! positional )); then
       word=\${alias_of[$word]:-$word}
-      if [[ -z $node && $word == help ]]; then
-        start=$i
-      elif (( $subs[(I)\${(b)word}:*] )); then
+      if (( $subs[(I)\${(b)word}:*] )); then
         node="\${node:+$node }$word"
         start=$i
         _vercel_load
+      elif [[ $node == help ]]; then
+        node=''
+        _vercel_load
+        if (( $subs[(I)\${(b)word}:*] )); then
+          node=$word
+          start=$i
+          _vercel_load
+        else
+          positional=1
+        fi
       else
         positional=1
       fi
@@ -484,7 +569,14 @@ _vercel() {
 
   _arguments -s -S -C : $opts $args && ret=0
   if [[ $state == command ]]; then
-    _describe -t commands 'vercel command' subs && ret=0
+    if [[ $node == help ]]; then
+      local -a help_subs=($subs)
+      _vercel_node ''
+      local -a all_subs=($help_subs $subs)
+      _describe -t commands 'vercel command' all_subs && ret=0
+    else
+      _describe -t commands 'vercel command' subs && ret=0
+    fi
     if [[ -z $node && $PREFIX == [./~]* ]]; then
       _wanted directories expl 'project path' _path_files -/ && ret=0
     fi

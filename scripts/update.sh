@@ -21,6 +21,11 @@ trap 'rm -rf "$workdir"' EXIT
 npm install --prefix "$workdir" --no-audit --no-fund --ignore-scripts --silent "vercel@$version"
 
 package_dir="$workdir/node_modules/vercel"
+if [[ ! -f "$package_dir/dist/root-help-commands.mjs" ]]; then
+  resolved_version="$(node -p "require('$package_dir/package.json').version")"
+  npm install --force --prefix "$workdir" --no-audit --no-fund --ignore-scripts --silent "@vercel/cli-support@$resolved_version"
+  package_dir="$workdir/node_modules/@vercel/cli-support"
+fi
 node "$root/scripts/generate.mjs" "$package_dir" > "$workdir/_vercel"
 zsh -n "$workdir/_vercel"
 
