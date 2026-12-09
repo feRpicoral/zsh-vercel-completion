@@ -103,12 +103,14 @@ offers 'vercel ' deploy env sandbox switch help ls
 offers 'vc ' deploy env
 offers 'vercel env ' add ls pull rm
 offers 'vercel --scope acme env ' add pull
+offers 'vercel help ' search env deploy
 offers 'vercel help env ' add pull
+offers 'vercel help search --' --with-help --json
 offers 'vercel --pr' --prod
 offers 'vercel env add --' --force --token
-offers_only 'vercel env add NAME ' production preview development
+offers_only 'vercel env add NAME --environment ' production preview development
 offers_only 'vercel env pull --environment ' production preview development
-offers_only 'vercel env ls --format ' json
+offers_only 'vercel ai-gateway leaderboard models --format ' table json csv
 offers_only 'vercel deploy ' app
 offers_only 'vercel ./' app
 offers 'vercel --local-config ' app vercel.json
